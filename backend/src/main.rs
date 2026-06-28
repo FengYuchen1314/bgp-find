@@ -40,8 +40,11 @@ async fn main() {
     let api = Router::new()
         .route("/health", get(routes::health))
         .route("/ping", post(routes::ping_handler))
+        .route("/ping/stream", post(routes::ping_stream_handler))
         .route("/tcping", post(routes::tcping_handler))
+        .route("/tcping/stream", post(routes::tcping_stream_handler))
         .route("/speed", post(routes::speed_handler))
+        .route("/speed/stream", post(routes::speed_stream_handler))
         .route("/bgp/info", get(routes::bgp_info_handler))
         .route("/bgp/route", get(routes::bgp_route_handler))
         .with_state(state);

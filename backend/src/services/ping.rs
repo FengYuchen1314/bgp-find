@@ -1,23 +1,23 @@
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 use serde::Serialize;
-use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence};
+use surge_ping::{Client, Config, PingIdentifier, PingSequence};
 
 use crate::{
     error::{AppError, AppResult},
     validation::resolve_host,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PingResultItem {
     pub seq: u32,
     pub rtt_ms: Option<f64>,
     pub status: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct PingResponse {
     pub host: String,
     pub resolved_ip: String,
@@ -31,166 +31,89 @@ pub struct PingResponse {
     pub results: Vec<PingResultItem>,
 }
 
-pub async fn run_ping(host: &str, count: u32, timeout_ms: u64) -> AppResult<PingResponse> {
-    let resolved_ip = resolve_host(host)?;
-    let ip: std::net::IpAddr = resolved_ip
-        .parse()
-        .map_err(|_| AppError::Internal("解析 IP 失败".into()))?;
+enum PingBackend {
+    Surge {
+        pinger: surge_ping::Pinger,
+    },
+    System {
+        host: String,
+    },
+}
 
-    match run_surge_ping(ip, count, timeout_ms).await {
-        Ok(resp) => Ok(PingResponse {
-            host: host.to_string(),
-            resolved_ip,
-            method: "icmp".into(),
-            ..resp
-        }),
-        Err(_) => {
-            let resp = run_system_ping(host, count, timeout_ms).await?;
-            Ok(PingResponse {
+pub struct PingSession {
+    backend: PingBackend,
+    pub host: String,
+    pub resolved_ip: String,
+    pub method: String,
+    timeout_ms: u64,
+}
+
+impl PingSession {
+    pub async fn new(host: &str, timeout_ms: u64) -> AppResult<Self> {
+        let resolved_ip = resolve_host(host)?;
+        let ip: std::net::IpAddr = resolved_ip
+            .parse()
+            .map_err(|_| AppError::Internal("解析 IP 失败".into()))?;
+
+        match try_surge_session(ip, timeout_ms).await {
+            Ok(pinger) => Ok(Self {
+                backend: PingBackend::Surge { pinger },
+                host: host.to_string(),
+                resolved_ip,
+                method: "icmp".into(),
+                timeout_ms,
+            }),
+            Err(_) => Ok(Self {
+                backend: PingBackend::System {
+                    host: host.to_string(),
+                },
                 host: host.to_string(),
                 resolved_ip,
                 method: "system".into(),
-                ..resp
-            })
+                timeout_ms,
+            }),
+        }
+    }
+
+    pub async fn ping_once(&mut self, seq: u32) -> PingResultItem {
+        match &mut self.backend {
+            PingBackend::Surge { pinger } => surge_ping_once(pinger, seq).await,
+            PingBackend::System { host } => system_ping_once(host, seq, self.timeout_ms).await,
         }
     }
 }
 
-async fn run_surge_ping(
-    ip: std::net::IpAddr,
-    count: u32,
-    timeout_ms: u64,
-) -> AppResult<PingResponse> {
-    let config = Config::default();
-    let client = Client::new(&config).map_err(|e| AppError::Internal(e.to_string()))?;
-    let mut pinger = client
-        .pinger(ip, PingIdentifier(rand_seq()))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let timeout = Duration::from_millis(timeout_ms);
+pub async fn run_ping(host: &str, count: u32, timeout_ms: u64) -> AppResult<PingResponse> {
+    let mut session = PingSession::new(host, timeout_ms).await?;
     let mut results = Vec::with_capacity(count as usize);
     let mut rtts = Vec::new();
 
-    for seq in 0..count {
-        let start = Instant::now();
-        match pinger
-            .ping(PingSequence(seq as u16), &timeout)
-            .await
-        {
-            Ok((IcmpPacket::V4(_), _)) | Ok((IcmpPacket::V6(_), _)) => {
-                let ms = start.elapsed().as_secs_f64() * 1000.0;
-                rtts.push(ms);
-                results.push(PingResultItem {
-                    seq: seq + 1,
-                    rtt_ms: Some(round_ms(ms)),
-                    status: "ok".into(),
-                });
-            }
-            Ok(_) => {
-                results.push(PingResultItem {
-                    seq: seq + 1,
-                    rtt_ms: None,
-                    status: "unexpected".into(),
-                });
-            }
-            Err(e) => {
-                results.push(PingResultItem {
-                    seq: seq + 1,
-                    rtt_ms: None,
-                    status: format!("error: {e}"),
-                });
-            }
+    for seq in 1..=count {
+        let item = session.ping_once(seq).await;
+        if let Some(ms) = item.rtt_ms {
+            rtts.push(ms);
         }
+        results.push(item);
     }
 
-    Ok(build_response(count, &rtts, results))
+    Ok(build_ping_response(
+        &session.host,
+        &session.resolved_ip,
+        count,
+        &rtts,
+        results,
+        session.method,
+    ))
 }
 
-async fn run_system_ping(host: &str, count: u32, timeout_ms: u64) -> AppResult<PingResponse> {
-    let timeout_sec = ((timeout_ms + 999) / 1000).max(1);
-    let output = if cfg!(windows) {
-        Command::new("ping")
-            .args([
-                "-n",
-                &count.to_string(),
-                "-w",
-                &(timeout_ms).to_string(),
-                host,
-            ])
-            .output()
-    } else {
-        Command::new("ping")
-            .args([
-                "-c",
-                &count.to_string(),
-                "-W",
-                &timeout_sec.to_string(),
-                host,
-            ])
-            .output()
-    }
-    .map_err(|e| AppError::Internal(format!("无法执行 ping 命令: {e}")))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !output.status.success() && stdout.trim().is_empty() {
-        return Err(AppError::Internal(format!(
-            "ping 失败: {}",
-            if stderr.is_empty() {
-                "未知错误".into()
-            } else {
-                stderr.to_string()
-            }
-        )));
-    }
-
-    parse_system_ping_output(&stdout, count)
-}
-
-fn parse_system_ping_output(output: &str, count: u32) -> AppResult<PingResponse> {
-    let time_re = Regex::new(r"(?i)(?:time[=<])([\d.]+)\s*ms").unwrap();
-    let mut results = Vec::new();
-    let mut rtts = Vec::new();
-
-    for cap in time_re.captures_iter(output) {
-        if let Some(ms_str) = cap.get(1) {
-            if let Ok(ms) = ms_str.as_str().parse::<f64>() {
-                let seq = results.len() as u32 + 1;
-                rtts.push(ms);
-                results.push(PingResultItem {
-                    seq,
-                    rtt_ms: Some(round_ms(ms)),
-                    status: "ok".into(),
-                });
-            }
-        }
-    }
-
-    while results.len() < count as usize {
-        results.push(PingResultItem {
-            seq: results.len() as u32 + 1,
-            rtt_ms: None,
-            status: if results.is_empty() && output.contains("timed out") {
-                "timeout".into()
-            } else if results.is_empty() {
-                "unreachable".into()
-            } else {
-                "timeout".into()
-            },
-        });
-    }
-
-    if results.iter().all(|r| r.rtt_ms.is_none()) {
-        return Err(AppError::Internal(
-            "ICMP ping 不可用，请尝试以管理员运行或使用 TCPing".into(),
-        ));
-    }
-
-    Ok(build_response(count, &rtts, results))
-}
-
-fn build_response(count: u32, rtts: &[f64], results: Vec<PingResultItem>) -> PingResponse {
+pub fn build_ping_response(
+    host: &str,
+    resolved_ip: &str,
+    count: u32,
+    rtts: &[f64],
+    results: Vec<PingResultItem>,
+    method: String,
+) -> PingResponse {
     let received = rtts.len() as u32;
     let loss = if count == 0 {
         0.0
@@ -199,16 +122,87 @@ fn build_response(count: u32, rtts: &[f64], results: Vec<PingResultItem>) -> Pin
     };
     let stats = compute_stats(rtts);
     PingResponse {
-        host: String::new(),
-        resolved_ip: String::new(),
+        host: host.to_string(),
+        resolved_ip: resolved_ip.to_string(),
         sent: count,
         received,
         packet_loss_pct: (loss * 10.0).round() / 10.0,
         min_ms: stats.0,
         avg_ms: stats.1,
         max_ms: stats.2,
-        method: String::new(),
+        method,
         results,
+    }
+}
+
+async fn try_surge_session(ip: std::net::IpAddr, timeout_ms: u64) -> AppResult<surge_ping::Pinger> {
+    let config = Config::default();
+    let client = Client::new(&config).map_err(|e| AppError::Internal(e.to_string()))?;
+    let mut pinger = client.pinger(ip, PingIdentifier(rand_seq())).await;
+    pinger.timeout(Duration::from_millis(timeout_ms));
+    Ok(pinger)
+}
+
+async fn surge_ping_once(pinger: &mut surge_ping::Pinger, seq: u32) -> PingResultItem {
+    match pinger.ping(PingSequence((seq - 1) as u16), &[]).await {
+        Ok((_, rtt)) => {
+            let ms = rtt.as_secs_f64() * 1000.0;
+            PingResultItem {
+                seq,
+                rtt_ms: Some(round_ms(ms)),
+                status: "ok".into(),
+            }
+        }
+        Err(e) => PingResultItem {
+            seq,
+            rtt_ms: None,
+            status: format!("error: {e}"),
+        },
+    }
+}
+
+async fn system_ping_once(host: &str, seq: u32, timeout_ms: u64) -> PingResultItem {
+    let output = if cfg!(windows) {
+        Command::new("ping")
+            .args(["-n", "1", "-w", &timeout_ms.to_string(), host])
+            .output()
+    } else {
+        let timeout_sec = ((timeout_ms + 999) / 1000).max(1);
+        Command::new("ping")
+            .args(["-c", "1", "-W", &timeout_sec.to_string(), host])
+            .output()
+    };
+
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let time_re = Regex::new(r"(?i)(?:time[=<])([\d.]+)\s*ms").unwrap();
+            if let Some(cap) = time_re.captures(&stdout) {
+                if let Some(ms_str) = cap.get(1) {
+                    if let Ok(ms) = ms_str.as_str().parse::<f64>() {
+                        return PingResultItem {
+                            seq,
+                            rtt_ms: Some(round_ms(ms)),
+                            status: "ok".into(),
+                        };
+                    }
+                }
+            }
+            PingResultItem {
+                seq,
+                rtt_ms: None,
+                status: if stdout.contains("timed out") {
+                    "timeout".into()
+                } else {
+                    "unreachable".into()
+                },
+            }
+        }
+        Err(e) => PingResultItem {
+            seq,
+            rtt_ms: None,
+            status: format!("error: {e}"),
+        },
     }
 }
 

@@ -1,3 +1,6 @@
+import type { BgpInfoResult, BgpRouteResult } from './bgp'
+export type { BgpInfoResult, BgpRouteResult, BgpNode, BgpEdge, BgpGraph } from './bgp'
+
 const API_BASE = '/api'
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -12,6 +15,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+export interface PingResultItem {
+  seq: number
+  rtt_ms: number | null
+  status: string
+}
+
 export interface PingResult {
   host: string
   resolved_ip: string
@@ -22,7 +31,13 @@ export interface PingResult {
   avg_ms: number | null
   max_ms: number | null
   method: string
-  results: { seq: number; rtt_ms: number | null; status: string }[]
+  results: PingResultItem[]
+}
+
+export interface TcpingResultItem {
+  seq: number
+  connect_ms: number | null
+  status: string
 }
 
 export interface TcpingResult {
@@ -34,7 +49,7 @@ export interface TcpingResult {
   min_ms: number | null
   avg_ms: number | null
   max_ms: number | null
-  results: { seq: number; connect_ms: number | null; status: string }[]
+  results: TcpingResultItem[]
 }
 
 export interface SpeedResult {
@@ -48,19 +63,14 @@ export interface SpeedResult {
   download_bytes: number
 }
 
-export interface BgpRouteResult {
-  cidr: string
-  asn: string
-}
-
-export interface BgpInfoResult {
-  ip: string
-  raw: string
-  parsed: {
-    origins: string[]
-    tier1_isps: string[]
-    paths: string[]
-  }
+export interface SpeedSummary {
+  url: string
+  sent: number
+  success: number
+  avg_total_ms: number | null
+  min_total_ms: number | null
+  max_total_ms: number | null
+  results: SpeedResult[]
 }
 
 export const api = {
@@ -69,8 +79,8 @@ export const api = {
     request<PingResult>('/ping', { method: 'POST', body: JSON.stringify(body) }),
   tcping: (body: { host: string; port: number; count?: number; timeout_ms?: number }) =>
     request<TcpingResult>('/tcping', { method: 'POST', body: JSON.stringify(body) }),
-  speed: (body: { url: string; timeout_ms?: number }) =>
-    request<SpeedResult>('/speed', { method: 'POST', body: JSON.stringify(body) }),
+  speed: (body: { url: string; count?: number; timeout_ms?: number }) =>
+    request<SpeedSummary>('/speed', { method: 'POST', body: JSON.stringify(body) }),
   bgpRoute: (ip: string) => request<BgpRouteResult>(`/bgp/route?ip=${encodeURIComponent(ip)}`),
   bgpInfo: (ip: string) => request<BgpInfoResult>(`/bgp/info?ip=${encodeURIComponent(ip)}`),
 }

@@ -63,22 +63,59 @@ pub fn validate_timeout_ms(timeout_ms: u64) -> AppResult<u64> {
     Ok(timeout_ms.min(MAX_TIMEOUT_MS))
 }
 
-pub fn validate_url(raw: &str) -> AppResult<String> {
+fn is_ipv4(host: &str) -> bool {
+    let ip_re = Regex::new(
+        r"^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$",
+    )
+    .unwrap();
+    ip_re.is_match(host)
+}
+
+fn parse_url_with_scheme(raw: &str, scheme: &str) -> AppResult<String> {
     let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(AppError::BadRequest("url 不能为空".into()));
-    }
-    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("https://{raw}")
-    };
-    let parsed = Url::parse(&with_scheme)
+    let parsed = Url::parse(&format!("{scheme}://{raw}"))
         .map_err(|_| AppError::BadRequest("url 格式无效".into()))?;
     if parsed.host_str().is_none() {
         return Err(AppError::BadRequest("url 缺少 host".into()));
     }
     Ok(parsed.to_string())
+}
+
+/// 生成待尝试的 URL 列表（自动补全协议，支持 http/https 回退）
+pub fn url_candidates(raw: &str) -> AppResult<Vec<String>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(AppError::BadRequest("url 不能为空".into()));
+    }
+
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        let parsed = Url::parse(raw).map_err(|_| AppError::BadRequest("url 格式无效".into()))?;
+        if parsed.host_str().is_none() {
+            return Err(AppError::BadRequest("url 缺少 host".into()));
+        }
+        return Ok(vec![parsed.to_string()]);
+    }
+
+    let host_part = raw.split('/').next().unwrap_or(raw).split(':').next().unwrap_or(raw);
+
+    if is_ipv4(host_part) {
+        return Ok(vec![
+            parse_url_with_scheme(raw, "http")?,
+            parse_url_with_scheme(raw, "https")?,
+        ]);
+    }
+
+    Ok(vec![
+        parse_url_with_scheme(raw, "https")?,
+        parse_url_with_scheme(raw, "http")?,
+    ])
+}
+
+pub fn validate_url(raw: &str) -> AppResult<String> {
+    url_candidates(raw)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::BadRequest("url 无效".into()))
 }
 
 pub fn resolve_host(host: &str) -> AppResult<String> {

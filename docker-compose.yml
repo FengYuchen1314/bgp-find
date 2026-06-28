@@ -1,0 +1,12 @@
+services:
+  bgp-find:
+    build: .
+    ports:
+      - "8080:8080"
+    cap_add:
+      - NET_RAW
+    environment:
+      BGP_API_BASE: https://bgp-view.jam114514.me
+      BIND_ADDR: 0.0.0.0:8080
+      STATIC_DIR: /app/static
+    restart: unless-stopped
